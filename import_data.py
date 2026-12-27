@@ -1,6 +1,8 @@
 
 import os
 import requests
+import time
+import httpx
 from dotenv import load_dotenv
 from supabase import create_client
 
@@ -537,6 +539,945 @@ def import_version_groups_and_games():
     print(f"Imported {len(game_records)} game versions.")
 
 
+# def import_game_availability():
+#     print("Loading Pokémon forms...")
+    
+#     forms = []
+#     page_size = 1000
+#     start = 0
+
+#     while True:
+#         response = supabase.table("pokemon_forms").select(
+#             "id, name"
+#         ).range(start, start + page_size - 1).execute()
+
+#         forms.extend(response.data)
+
+#         if len(response.data) < page_size:
+#             break
+
+#         start += page_size
+
+#     games_response = supabase.table("games").select("id").execute()
+#     game_ids = {game["id"] for game in games_response.data}
+
+#     availability_records = set()
+#     acquisition_records = set()
+#     location_records = {}
+#     encounter_records = []
+
+#     print(f"Processing {len(forms)} Pokémon forms...")
+
+#     for index, pokemon in enumerate(forms, start=1):
+#         url = (
+#             "https://pokeapi.co/api/v2/pokemon/"
+#             f"{pokemon['id']}/encounters"
+#         )
+
+#         response = requests.get(url, timeout=30)
+#         response.raise_for_status()
+
+#         encounters = response.json()
+
+#         for location_data in encounters:
+#             location_name = location_data["location_area"]["name"]
+
+#             for version_detail in location_data["version_details"]:
+#                 game_id = version_detail["version"]["name"]
+
+#                 if game_id not in game_ids:
+#                     continue
+
+#                 form_id = pokemon["id"]
+
+#                 availability_records.add((game_id, form_id))
+#                 acquisition_records.add((game_id, form_id, "wild"))
+
+#                 location_key = (game_id, location_name)
+
+#                 location_records[location_key] = {
+#                     "game_id": game_id,
+#                     "name": location_name
+#                 }
+
+#                 for detail in version_detail["encounter_details"]:
+#                     encounter_records.append({
+#                         "game_id": game_id,
+#                         "location_name": location_name,
+#                         "pokemon_form_id": form_id,
+#                         "method": detail["method"]["name"],
+#                         "min_level": detail["min_level"],
+#                         "max_level": detail["max_level"],
+#                         "notes": ", ".join(
+#                             condition["name"]
+#                             for condition in detail["condition_values"]
+#                         ) or None,
+#                         "source": "PokeAPI"
+#                     })
+
+#         if index % 50 == 0:
+#             print(f"Processed {index}/{len(forms)} forms...")
+
+#     print("Importing availability...")
+
+#     availability_data = [
+#         {
+#             "game_id": game_id,
+#             "pokemon_form_id": form_id
+#         }
+#         for game_id, form_id in availability_records
+#     ]
+
+#     for start in range(0, len(availability_data), 500):
+#         supabase.table("game_availability").upsert(
+#             availability_data[start:start + 500],
+#             on_conflict="game_id,pokemon_form_id"
+#         ).execute()
+
+#     print("Importing acquisition methods...")
+
+#     acquisition_data = [
+#         {
+#             "game_id": game_id,
+#             "pokemon_form_id": form_id,
+#             "acquisition_method": method,
+#             "source": "PokeAPI"
+#         }
+#         for game_id, form_id, method in acquisition_records
+#     ]
+
+#     for start in range(0, len(acquisition_data), 500):
+#         supabase.table("game_acquisition_methods").upsert(
+#             acquisition_data[start:start + 500],
+#             on_conflict="game_id,pokemon_form_id,acquisition_method"
+#         ).execute()
+
+#     print("Importing locations...")
+
+#     for record in location_records.values():
+#         supabase.table("locations").upsert(
+#             record,
+#             on_conflict="game_id,name"
+#         ).execute()
+
+#     print("Importing encounters...")
+
+#     for game_id, location_name in location_records:
+#         location_response = supabase.table("locations").select(
+#             "id"
+#         ).eq("game_id", game_id).eq(
+#             "name", location_name
+#         ).execute()
+
+#         if not location_response.data:
+#             continue
+
+#         location_id = location_response.data[0]["id"]
+
+#         matching_encounters = [
+#             {
+#                 "game_id": record["game_id"],
+#                 "location_id": location_id,
+#                 "pokemon_form_id": record["pokemon_form_id"],
+#                 "method": record["method"],
+#                 "min_level": record["min_level"],
+#                 "max_level": record["max_level"],
+#                 "notes": record["notes"],
+#                 "source": record["source"]
+#             }
+#             for record in encounter_records
+#             if record["game_id"] == game_id
+#             and record["location_name"] == location_name
+#         ]
+
+#         for start in range(0, len(matching_encounters), 500):
+#             supabase.table("encounters").insert(
+#                 matching_encounters[start:start + 500]
+#             ).execute()
+
+#     print(f"Imported {len(availability_data)} game availability records.")
+#     print(f"Imported {len(acquisition_data)} acquisition records.")
+#     print(f"Imported {len(location_records)} locations.")
+#     print(f"Imported {len(encounter_records)} encounters.")
+
+
+def import_encounters():
+    import time
+    from httpx import RemoteProtocolError, TimeoutException
+    from postgrest.exceptions import APIError
+
+    BATCH_SIZE = 100
+    PAGE_SIZE = 1000
+    MAX_RETRIES = 5
+
+    def fetch_all(table, columns):
+        records = []
+        start = 0
+
+        while True:
+            response = supabase.table(table).select(
+                columns
+            ).range(start, start + PAGE_SIZE - 1).execute()
+
+            records.extend(response.data)
+
+            if len(response.data) < PAGE_SIZE:
+                break
+
+            start += PAGE_SIZE
+
+        return records
+
+    def insert_batch(batch):
+        for attempt in range(MAX_RETRIES):
+            try:
+                supabase.table("encounters").insert(batch).execute()
+                return
+
+            except (RemoteProtocolError, TimeoutException) as error:
+                print(f"Connection error: {error}")
+
+            except APIError as error:
+                print(f"Supabase error: {error}")
+                raise
+
+            if attempt < MAX_RETRIES - 1:
+                wait_time = 2 ** attempt
+                print(f"Retrying in {wait_time} seconds...")
+                time.sleep(wait_time)
+
+        raise RuntimeError("Encounter batch failed after all retries.")
+
+    print("Loading Pokémon forms...")
+    forms = fetch_all("pokemon_forms", "id, name")
+    print(f"Loaded {len(forms)} forms.")
+
+    print("Loading all locations...")
+    locations = fetch_all("locations", "id, game_id, name")
+
+    location_lookup = {
+        (location["game_id"], location["name"]): location["id"]
+        for location in locations
+    }
+
+    print(f"Loaded {len(location_lookup)} locations.")
+
+    batch = []
+    imported = 0
+    skipped = 0
+
+    print("Fetching encounter data from PokéAPI...")
+
+    for index, pokemon in enumerate(forms, start=1):
+        url = (
+            "https://pokeapi.co/api/v2/pokemon/"
+            f"{pokemon['id']}/encounters"
+        )
+
+        for attempt in range(MAX_RETRIES):
+            try:
+                response = requests.get(url, timeout=60)
+                response.raise_for_status()
+                encounter_data = response.json()
+                break
+
+            except requests.RequestException as error:
+                if attempt == MAX_RETRIES - 1:
+                    raise RuntimeError(
+                        f"Failed to fetch encounters for {pokemon['name']}"
+                    ) from error
+
+                wait_time = 2 ** attempt
+                print(f"Request failed. Retrying in {wait_time} seconds...")
+                time.sleep(wait_time)
+
+        for location_data in encounter_data:
+            location_name = location_data["location_area"]["name"]
+
+            for version_detail in location_data["version_details"]:
+                game_id = version_detail["version"]["name"]
+
+                location_id = location_lookup.get(
+                    (game_id, location_name)
+                )
+
+                if location_id is None:
+                    skipped += 1
+                    continue
+
+                for detail in version_detail["encounter_details"]:
+                    batch.append({
+                        "game_id": game_id,
+                        "location_id": location_id,
+                        "pokemon_form_id": pokemon["id"],
+                        "method": detail["method"]["name"],
+                        "min_level": detail["min_level"],
+                        "max_level": detail["max_level"],
+                        "notes": ", ".join(
+                            condition["name"]
+                            for condition in detail["condition_values"]
+                        ) or None,
+                        "source": "PokeAPI"
+                    })
+
+                    if len(batch) >= BATCH_SIZE:
+                        insert_batch(batch)
+                        imported += len(batch)
+                        batch.clear()
+
+                        print(f"Imported {imported} encounter records...")
+
+        if index % 50 == 0:
+            print(f"Processed {index}/{len(forms)} Pokémon forms.")
+
+    if batch:
+        insert_batch(batch)
+        imported += len(batch)
+
+    print("\nEncounter import complete.")
+    print(f"Imported encounter records: {imported}")
+    print(f"Skipped entries without matching locations: {skipped}")
+
+def inspect_pokedexes():
+    url = "https://pokeapi.co/api/v2/pokedex/"
+    pokedexes = []
+
+    # Retrieve every page
+    while url:
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+
+        data = response.json()
+        pokedexes.extend(data["results"])
+        url = data["next"]
+
+    print("Total Pokédexes:", len(pokedexes))
+
+    # Retrieve details for every Pokédex
+    for entry in pokedexes:
+        response = requests.get(entry["url"], timeout=30)
+        response.raise_for_status()
+
+        dex = response.json()
+
+        region = (
+            dex["region"]["name"]
+            if dex["region"]
+            else "None"
+        )
+
+        version_groups = [
+            group["name"]
+            for group in dex["version_groups"]
+        ]
+
+        print(
+            f'{dex["name"]} | '
+            f'Region: {region} | '
+            f'Main series: {dex["is_main_series"]} | '
+            f'Entries: {len(dex["pokemon_entries"])} | '
+            f'Games: {", ".join(version_groups)}'
+        )
+def fetch_all_supabase(table, columns="*"):
+    """Retrieve every row from a Supabase table."""
+    results = []
+    offset = 0
+    page_size = 1000
+
+    while True:
+        response = (
+            supabase.table(table)
+            .select(columns)
+            .range(offset, offset + page_size - 1)
+            .execute()
+        )
+
+        batch = response.data or []
+        results.extend(batch)
+
+        if len(batch) < page_size:
+            break
+
+        offset += len(batch)
+
+    return results
+
+
+def fetch_all_pokeapi(url):
+    """Retrieve every page from a PokéAPI endpoint."""
+    results = []
+
+    while url:
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+
+        data = response.json()
+        results.extend(data["results"])
+        url = data["next"]
+
+    return results
+
+
+def upsert_in_batches(table, records, conflict_columns, batch_size=100):
+    """Idempotently insert records in transport-sized batches."""
+    inserted = 0
+
+    for start in range(0, len(records), batch_size):
+        batch = records[start:start + batch_size]
+
+        for attempt in range(5):
+            try:
+                supabase.table(table).upsert(
+                    batch,
+                    on_conflict=conflict_columns,
+                    ignore_duplicates=True
+                ).execute()
+
+                inserted += len(batch)
+                break
+
+            except (
+                httpx.TransportError,
+                httpx.TimeoutException
+            ):
+                if attempt == 4:
+                    raise
+
+                time.sleep(2 ** attempt)
+
+    return inserted
+
+
+def import_regional_pokedex_availability():
+    print("Loading existing database data...")
+
+    games = fetch_all_supabase(
+        "games",
+        "id, version_group_id"
+    )
+
+    version_groups = fetch_all_supabase(
+        "version_groups",
+        "id, name"
+    )
+
+    species = fetch_all_supabase(
+        "pokemon_species",
+        "id, name"
+    )
+
+    forms = fetch_all_supabase(
+        "pokemon_forms",
+        "id, species_id, is_default"
+    )
+
+    # Build lookup dictionaries.
+    species_lookup = {
+        row["name"]: row["id"]
+        for row in species
+    }
+
+    default_forms = {
+        row["species_id"]: row["id"]
+        for row in forms
+        if row["is_default"]
+    }
+
+    version_group_lookup = {
+        row["name"]: row["id"]
+        for row in version_groups
+    }
+
+    games_by_version_group = {}
+
+    for game in games:
+        games_by_version_group.setdefault(
+            game["version_group_id"], []
+        ).append(game["id"])
+
+    # Expansion version groups contribute to their base games.
+    dlc_game_overrides = {
+        "the-isle-of-armor": ["sword", "shield"],
+        "the-crown-tundra": ["sword", "shield"],
+        "the-teal-mask": ["scarlet", "violet"],
+        "the-indigo-disk": ["scarlet", "violet"],
+    }
+
+    print("Retrieving regional Pokédexes...")
+
+    pokedex_list = fetch_all_pokeapi(
+        "https://pokeapi.co/api/v2/pokedex/"
+    )
+
+    availability_pairs = set()
+    dex_sources = {}
+    unresolved_species = set()
+    unresolved_groups = set()
+    unmapped_dexes = []
+
+    processed_dexes = 0
+
+    for dex_entry in pokedex_list:
+        response = requests.get(
+            dex_entry["url"],
+            timeout=30
+        )
+        response.raise_for_status()
+
+        dex = response.json()
+
+        # Exclude National and non-regional Pokédexes.
+        if not dex["is_main_series"] or not dex["region"]:
+            continue
+
+        dex_name = dex["name"]
+        target_games = set()
+
+        
+
+        for group in dex["version_groups"]:
+            group_name = group["name"]
+
+            if group_name in dlc_game_overrides:
+                target_games.update(
+                    dlc_game_overrides[group_name]
+                )
+                continue
+
+            group_id = version_group_lookup.get(group_name)
+
+            if group_id is None:
+                unresolved_groups.add(group_name)
+                continue
+
+            target_games.update(
+                games_by_version_group.get(group_id, [])
+            )
+
+        if not target_games:
+            unmapped_dexes.append(dex_name)
+            continue
+
+        processed_dexes += 1
+
+        print(
+            f"Processing {dex_name}: "
+            f"{len(dex['pokemon_entries'])} entries, "
+            f"{len(target_games)} games"
+        )
+
+        for entry in dex["pokemon_entries"]:
+            species_name = entry["pokemon_species"]["name"]
+
+            species_id = species_lookup.get(species_name)
+
+            if species_id is None:
+                unresolved_species.add(species_name)
+                continue
+
+            form_id = default_forms.get(species_id)
+
+            if form_id is None:
+                unresolved_species.add(
+                    f"{species_name} (missing default form)"
+                )
+                continue
+
+            for game_id in target_games:
+                pair = (game_id, form_id)
+
+                availability_pairs.add(pair)
+
+                dex_sources.setdefault(
+                    pair, set()
+                ).add(dex_name)
+
+    # Construct availability records.
+    availability_records = [
+        {
+            "game_id": game_id,
+            "pokemon_form_id": form_id
+        }
+        for game_id, form_id in sorted(availability_pairs)
+    ]
+
+    # Construct acquisition records with provenance.
+    acquisition_records = [
+        {
+            "game_id": game_id,
+            "pokemon_form_id": form_id,
+            "acquisition_method": "regional-pokedex",
+            "source": "PokeAPI",
+            "notes": (
+                "Regional Pokédex: "
+                + ", ".join(sorted(dex_sources[(game_id, form_id)]))
+            )
+        }
+        for game_id, form_id in sorted(availability_pairs)
+    ]
+
+    print("\nImport summary")
+    print("------------------------------")
+    print("Regional Pokédexes processed:", processed_dexes)
+    print("Unique game/form pairs:", len(availability_records))
+    print("Unresolved species:", len(unresolved_species))
+    print("Unresolved version groups:", len(unresolved_groups))
+    print("Unmapped Pokédexes:", len(unmapped_dexes))
+
+    if unresolved_species:
+        print("\nUnresolved species:")
+        for name in sorted(unresolved_species):
+            print(" ", name)
+
+    if unresolved_groups:
+        print("\nUnresolved version groups:")
+        for name in sorted(unresolved_groups):
+            print(" ", name)
+
+    if unmapped_dexes:
+        print("\nUnmapped Pokédexes:")
+        for name in sorted(unmapped_dexes):
+            print(" ", name)
+
+    print("\nInserting availability records...")
+
+    availability_count = upsert_in_batches(
+        "game_availability",
+        availability_records,
+        "game_id,pokemon_form_id"
+    )
+
+    print("Availability upsert requests completed:", availability_count)
+
+    print("\nInserting acquisition records...")
+
+    acquisition_count = upsert_in_batches(
+        "game_acquisition_methods",
+        acquisition_records,
+        "game_id,pokemon_form_id,acquisition_method"
+    )
+
+    print("Acquisition upsert requests completed:", acquisition_count)
+
+    print("\nRegional Pokédex import finished.")
+
+def import_pokemon_learnsets():
+    print("Loading database reference data...")
+
+    forms = fetch_all_supabase(
+        "pokemon_forms",
+        columns="id,species_id,name"
+    )
+
+    availability = fetch_all_supabase(
+        "game_availability",
+        columns="game_id,pokemon_form_id"
+    )
+
+    games = fetch_all_supabase(
+        "games",
+        columns="id,version_group_id"
+    )
+
+    version_groups = fetch_all_supabase(
+        "version_groups",
+        columns="id,name"
+    )
+
+    moves = fetch_all_supabase(
+        "moves",
+        columns="id,name"
+    )
+
+    available_pairs = {
+        (row["game_id"], row["pokemon_form_id"])
+        for row in availability
+    }
+
+    move_ids_by_name = {
+        row["name"]: row["id"]
+        for row in moves
+    }
+
+    version_group_names = {
+        row["id"]: row["name"]
+        for row in version_groups
+    }
+
+    games_by_version_group = {}
+
+    for game in games:
+        version_group_id = game["version_group_id"]
+
+        if version_group_id is not None:
+            games_by_version_group.setdefault(
+                version_group_id, []
+            ).append(game["id"])
+
+    # DLC learnsets are included in the corresponding base games.
+    dlc_game_overrides = {
+    "the-isle-of-armor": [
+        "sword",
+        "shield",
+        "the-isle-of-armor-sword",
+        "the-isle-of-armor-shield"
+    ],
+    "the-crown-tundra": [
+        "sword",
+        "shield",
+        "the-crown-tundra-sword",
+        "the-crown-tundra-shield"
+    ],
+    "the-teal-mask": ["scarlet", "violet"],
+    "the-indigo-disk": ["scarlet", "violet"],
+    }
+
+    # Orre games use standard Generation III level-up learnsets.
+    orre_overrides = {
+        "ruby-sapphire": ["colosseum"],
+        "emerald": ["xd"],
+    }
+
+    def fetch_pokemon(pokemon_id):
+        url = f"https://pokeapi.co/api/v2/pokemon/{pokemon_id}/"
+
+        for attempt in range(6):
+            try:
+                response = requests.get(url, timeout=30)
+
+                if response.status_code == 429:
+                    time.sleep(min(2 ** attempt, 30))
+                    continue
+
+                response.raise_for_status()
+                return response.json()
+
+            except requests.RequestException:
+                if attempt == 5:
+                    raise
+
+                time.sleep(min(2 ** attempt, 30))
+
+        raise RuntimeError(
+            f"Could not retrieve Pokémon ID {pokemon_id}"
+        )
+
+    def fetch_move_type(move_url):
+        for attempt in range(6):
+            try:
+                response = requests.get(
+                    move_url,
+                    timeout=30
+                )
+
+                if response.status_code == 429:
+                    time.sleep(min(2 ** attempt, 30))
+                    continue
+
+                response.raise_for_status()
+                data = response.json()
+
+                return data["type"]["name"]
+
+            except requests.RequestException:
+                if attempt == 5:
+                    raise
+
+                time.sleep(min(2 ** attempt, 30))
+
+        return None
+
+    learnset_records = set()
+    unmatched_moves = {}
+    shadow_moves = set()
+    failed_pokemon = []
+
+    total_forms = len(forms)
+
+    print(f"Processing {total_forms} Pokémon forms...")
+
+    for index, form in enumerate(forms, start=1):
+        pokemon_id = form["id"]
+        form_id = form["id"]
+
+        try:
+            pokemon_data = fetch_pokemon(pokemon_id)
+
+        except Exception as error:
+            failed_pokemon.append({
+                "pokemon_form_id": form_id,
+                "name": form["name"],
+                "error": str(error)
+            })
+
+            continue
+
+        for move_entry in pokemon_data.get("moves", []):
+            move_data = move_entry["move"]
+            move_name = move_data["name"]
+
+            move_id = move_ids_by_name.get(move_name)
+
+            # Check whether an unmatched move is a Shadow-type move.
+            if move_id is None:
+                if move_name not in unmatched_moves:
+                    try:
+                        move_type = fetch_move_type(
+                            move_data["url"]
+                        )
+
+                        if move_type == "shadow":
+                            shadow_moves.add(move_name)
+                        else:
+                            unmatched_moves[move_name] = (
+                                move_data["url"]
+                            )
+
+                    except Exception:
+                        unmatched_moves[move_name] = (
+                            move_data["url"]
+                        )
+
+                continue
+
+            for detail in move_entry.get(
+                "version_group_details", []
+            ):
+                version_group_id = detail[
+                    "version_group"
+                ]["url"].rstrip("/").split("/")[-1]
+
+                version_group_id = int(version_group_id)
+
+                version_group_name = version_group_names.get(
+                    version_group_id
+                )
+
+                if not version_group_name:
+                    continue
+
+                learn_method = detail[
+                    "move_learn_method"
+                ]["name"]
+
+                level = int(detail["level_learned_at"])
+
+                # Normal games associated with this version group.
+                target_games = set(
+                    games_by_version_group.get(
+                        version_group_id, []
+                    )
+                )
+
+                if version_group_name == "sword-shield":
+                    target_games.update([
+                        "the-isle-of-armor-sword",
+                        "the-isle-of-armor-shield",
+                        "the-crown-tundra-sword",
+                        "the-crown-tundra-shield"
+                    ])
+
+                # DLC version groups contribute to base games.
+                if version_group_name in dlc_game_overrides:
+                    target_games.update(
+                        dlc_game_overrides[version_group_name]
+                    )
+
+                # Add the Orre games using their specified source.
+                orre_games = orre_overrides.get(
+                    version_group_name, []
+                )
+
+                for game_id in orre_games:
+                    if learn_method == "level-up":
+                        target_games.add(game_id)
+
+                for game_id in target_games:
+                    # Orre receives level-up moves only.
+                    if game_id in ("colosseum", "xd"):
+                        if learn_method != "level-up":
+                            continue
+
+                    # Never insert a form unavailable in that game.
+                    if (game_id, form_id) not in available_pairs:
+                        continue
+
+                    learnset_records.add((
+                        game_id,
+                        form_id,
+                        move_id,
+                        learn_method,
+                        level
+                    ))
+
+        if index % 50 == 0 or index == total_forms:
+            print(
+                f"Processed {index}/{total_forms} Pokémon forms..."
+            )
+
+    print("\nPreparing learnset records...")
+
+    records = [
+        {
+            "game_id": game_id,
+            "pokemon_form_id": form_id,
+            "move_id": move_id,
+            "learn_method": learn_method,
+            "level": level,
+            "source": "PokeAPI"
+        }
+        for (
+            game_id,
+            form_id,
+            move_id,
+            learn_method,
+            level
+        ) in learnset_records
+    ]
+
+    print(f"Learnset records prepared: {len(records)}")
+
+    print("\nInserting learnsets...")
+
+    upserted = upsert_in_batches(
+        "pokemon_learnsets",
+        records,
+        conflict_columns=(
+            "game_id,pokemon_form_id,move_id,learn_method,level"
+        ),
+        batch_size=100
+    )
+
+    print("\nLearnset import summary")
+    print("------------------------------")
+    print(f"Pokémon forms processed: {total_forms}")
+    print(f"Learnset records prepared: {len(records)}")
+    print(f"Upsert requests completed: {upserted}")
+    print(f"Shadow moves excluded: {len(shadow_moves)}")
+    print(f"Unmatched non-Shadow moves: {len(unmatched_moves)}")
+    print(f"Failed Pokémon requests: {len(failed_pokemon)}")
+
+    if shadow_moves:
+        print("\nExcluded Shadow moves:")
+        for name in sorted(shadow_moves):
+            print(f"  {name}")
+
+    if unmatched_moves:
+        print("\nUnmatched moves:")
+        for name, url in sorted(unmatched_moves.items()):
+            print(f"  {name}: {url}")
+
+    if failed_pokemon:
+        print("\nFailed Pokémon requests:")
+        for failure in failed_pokemon:
+            print(
+                f"  {failure['name']} "
+                f"(form ID {failure['pokemon_form_id']}): "
+                f"{failure['error']}"
+            )
+
+    print("\nLearnset import finished.")
+
 if __name__ == "__main__":
     test_connection()
-    import_version_groups_and_games()
+    import_pokemon_learnsets()

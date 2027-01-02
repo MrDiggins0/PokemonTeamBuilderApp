@@ -32,7 +32,7 @@ def main():
     if not url:
         raise SystemExit("Add TARGET_DATABASE_URL to .env first.")
 
-    folder = Path(__file__).with_name("snapshot")
+    folder = Path(__file__).resolve().parent.parent / "snapshot"
     missing = [t for t in TABLES if not (folder / f"{t}.csv.gz").exists()]
     if missing:
         raise SystemExit(f"Missing snapshot files: {missing}")

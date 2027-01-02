@@ -1,10 +1,14 @@
 """Read-only backup: saves every table to snapshot/<table>.csv.gz."""
 import csv
 import gzip
+import sys
 import time
 from pathlib import Path
 
 import httpx
+
+# import_data.py lives in the importscripts folder.
+sys.path.insert(0, str(Path(__file__).resolve().parent / "importscripts"))
 
 from import_data import supabase
 

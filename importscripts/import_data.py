@@ -1,3 +1,10 @@
+"""Imports NEW data from PokeAPI.
+ 
+Do NOT use this to rebuild the database: it does not include the manual
+availability fixes. Use restore_snapshot.py instead.
+"""
+
+
 
 import os
 import requests
